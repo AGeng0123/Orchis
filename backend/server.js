@@ -3,25 +3,36 @@
 // ---------------------------------------------------------------
 import express from "express";
 import cors from "cors";
+import helmet from "helmet";
+import rateLimit from "express-rate-limit";
 import dotenv from "dotenv";
 import agents from "./agents/index.js";
 
 dotenv.config();
 
 const app = express();
+
+// Security middleware
+app.use(helmet());
 app.use(cors({ origin: process.env.FRONTEND_URL || "http://localhost:3000" }));
-app.use(express.json());
+
+// Rate limiter
+const limiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 100 });
+app.use(limiter);
+
+// Body parsing
+app.use(express.json({ limit: "10kb" }));
 
 /**
  * FreeAI helper – wraps the public FreeAI endpoint.
- * The real URL/format may differ; adjust to the actual FreeAI API.
+ * Adjust the URL/model names to match the actual FreeAI API.
  */
 async function freeAIChat({ model, messages }) {
   const resp = await fetch("https://api.freeai.io/v1/chat/completions", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${process.env.FREEAI_API_KEY}`, // ← your secret
+      Authorization: `Bearer ${process.env.FREEAI_API_KEY}`,
     },
     body: JSON.stringify({ model, messages }),
   });
@@ -32,34 +43,56 @@ async function freeAIChat({ model, messages }) {
   return resp.json();
 }
 
-/* ------------------- Agent CRUD ------------------- */
+// ---------- Helper: validate agent data ----------
+function validateAgent(data) {
+  if (!data || typeof data.name !== "string") return false;
+  return true;
+}
 
-app.get("/api/agents", (req, res) => res.json(agents.list()));
+// ---------- Agent CRUD ----------
+app.get("/api/agents", (req, res) => {
+  res.json(agents.list());
+});
+
 app.post("/api/agents", (req, res) => {
   const { name, systemPrompt, model } = req.body;
-  if (!name) return res.status(400).json({ error: "name required" });
-  agents.create({ name, systemPrompt, model });
+  if (!name || typeof name !== "string") {
+    return res.status(400).json({ error: "name is required and must be a string" });
+  }
+  if (systemPrompt && typeof systemPrompt !== "string") {
+    return res.status(400).json({ error: "systemPrompt must be a string" });
+  }
+  if (model && typeof model !== "string") {
+    return res.status(400).json({ error: "model must be a string" });
+  }
+  agents.create({ name, systemPrompt: systemPrompt || "You are a helpful coding assistant.", model: model || "gpt-4" });
   res.json({ ok: true, agent: agents.get(name) });
 });
+
 app.delete("/api/agents/:name", (req, res) => {
-  agents.delete(req.params.name);
+  const removed = agents.delete(req.params.name);
+  if (!removed) return res.status(404).json({ error: "agent not found" });
   res.json({ ok: true });
 });
+
 app.post("/api/agents/:name/switch-model", (req, res) => {
   const { model } = req.body;
+  if (!model || typeof model !== "string") {
+    return res.status(400).json({ error: "model is required and must be a string" });
+  }
   agents.setModel(req.params.name, model);
   res.json({ ok: true, model: agents.get(req.params.name).model });
 });
 
-/* ------------------- Orchestration ------------------- */
-
-// User sends a message → system finds the “orchestrator” agent (or creates one)
+// ---------- Orchestration ----------
 app.post("/api/chat", async (req, res) => {
   const { text, agentId = "orchestrator" } = req.body;
+  if (!text || typeof text !== "string") {
+    return res.status(400).json({ error: "text is required and must be a string" });
+  }
   const agent = agents.get(agentId);
   if (!agent) return res.status(404).json({ error: "agent not found" });
 
-  // Preserve conversation history per‑agent in memory (use DB/Redis in prod)
   let history = agent.history ?? [];
   history.push({ role: "user", content: text });
 
@@ -76,24 +109,25 @@ app.post("/api/chat", async (req, res) => {
     history.push({ role: "assistant", content: reply });
     agent.history = history;
 
-    // Echo reply back; you could also dispatch to other agents here
     res.json({ reply, agentId, history });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error("Chat error:", e);
+    res.status(500).json({ error: e.message || "Unknown error" });
   }
 });
 
-/* ------------------- Autonomous polling ------------------- */
-
-// Simple background job that lets an agent “think” every N ms
+// ---------- Autonomous polling ----------
 let polls = {};
+
 app.post("/api/agents/:name/start-poll", (req, res) => {
-  const { interval = 5000 } = req.body; // ms
+  const { interval = 5000 } = req.body;
+  if (typeof interval !== "number" || interval <= 0) {
+    return res.status(400).json({ error: "interval must be a positive number" });
+  }
   if (polls[req.params.name]) clearInterval(polls[req.params.name]);
   polls[req.params.name] = setInterval(async () => {
     const a = agents.get(req.params.name);
     if (!a) return clearInterval(polls[req.params.name]);
-    // Example: ask the agent to reflect on its last message
     if (a.history.length) {
       const last = a.history[a.history.length - 1];
       if (last.role === "assistant") {
@@ -111,17 +145,24 @@ app.post("/api/agents/:name/start-poll", (req, res) => {
           });
           console.log(`[autonomous] ${req.params.name}:`, comp.choices[0].message.content);
         } catch (e) {
-          console.error(e);
+          console.error(`[autonomous error] ${req.params.name}:`, e);
         }
       }
     }
   }, interval);
   res.json({ ok: true, interval });
 });
+
 app.post("/api/agents/:name/stop-poll", (req, res) => {
   clearInterval(polls[req.params.name]);
   delete polls[req.params.name];
   res.json({ ok: true });
+});
+
+// Global error handler
+app.use((err, _req, res, _next) => {
+  console.error("Unhandled error:", err);
+  res.status(500).json({ error: err.message || "Internal server error" });
 });
 
 const PORT = process.env.BACKEND_PORT || 4000;
